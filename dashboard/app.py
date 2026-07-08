@@ -23,6 +23,7 @@ BUCKET = os.environ.get("IPSSI_S3_BUCKET", "ipssi-datalake")
 GOLD_PREFIX = "gold/city-bike"
 SILVER_PREFIX = "silver/city-bike"
 WEATHER_GOLD_PREFIX = "gold/batch_weather"
+IOT_GOLD_PREFIX = "gold/iot_pollution"
 
 CITY_COLORS = px.colors.qualitative.Set2
 
@@ -85,6 +86,15 @@ def load_latest_gold(metric: str, key: Optional[str] = None) -> pd.DataFrame:
     return read_parquet(target)
 
 
+@st.cache_data(ttl=300)
+def load_iot_gold(metric: str) -> pd.DataFrame:
+    key = f"{IOT_GOLD_PREFIX}/{metric}.parquet"
+    try:
+        return read_parquet(key)
+    except Exception:
+        return pd.DataFrame()
+
+
 @st.cache_data(ttl=3600)
 def load_weather_gold(metric: str) -> pd.DataFrame:
     key = f"{WEATHER_GOLD_PREFIX}/{metric}.parquet"
@@ -138,6 +148,256 @@ def _no_weather_data() -> None:
 # ---------------------------------------------------------------------------
 # Page Météo
 # ---------------------------------------------------------------------------
+
+
+def _render_iot_page() -> None:
+    df_zones    = load_iot_gold("top_zones")
+    df_daily    = load_iot_gold("daily_variation")
+    df_ranking  = load_iot_gold("pollutant_ranking")
+    df_anomaly  = load_iot_gold("anomaly_episodes")
+
+    if df_zones.empty:
+        st.info(
+            "Aucune donnée IOT disponible. "
+            "Lance le DAG **iot_pollution_pipeline** depuis Airflow (http://localhost:8080) "
+            "et ajoute **OPENAQ_API_KEY** dans ton `.env`.",
+            icon="🏭",
+        )
+        return
+
+    cities_available = sorted(df_zones["city"].dropna().unique()) if not df_zones.empty else []
+    pollutants_available = sorted(df_zones["pollutant"].dropna().unique()) if not df_zones.empty else []
+    nb_anomalies = len(df_anomaly) if not df_anomaly.empty else 0
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("🏙️ Villes", str(len(cities_available)))
+    c2.metric("☁️ Polluants", str(len(pollutants_available)))
+    c3.metric("📍 Stations", str(df_zones["location_name"].nunique()) if not df_zones.empty else "—")
+    c4.metric("🚨 Épisodes anormaux", str(nb_anomalies))
+    st.divider()
+
+    tab_q1, tab_q2, tab_q3, tab_q4 = st.tabs([
+        "📍 Q1 — Zones polluées",
+        "🕐 Q2 — Variation journalière",
+        "☁️ Q3 — Polluants dominants",
+        "🚨 Q4 — Épisodes anormaux",
+    ])
+
+    POLLUTANT_LABELS = {
+        "pm25": "PM2.5", "pm10": "PM10",
+        "o3": "Ozone", "no2": "NO₂", "co": "CO",
+    }
+
+    # ---- Q1 : zones les plus polluées ----------------------------------------
+    with tab_q1:
+        st.markdown("### Zones présentant les niveaux de pollution les plus élevés")
+        st.caption("Moyenne sur les 30 derniers jours disponibles.")
+
+        if df_zones.empty:
+            st.info("Pas de données.")
+        else:
+            pol_sel = st.selectbox(
+                "Polluant",
+                options=pollutants_available,
+                format_func=lambda p: POLLUTANT_LABELS.get(p, p),
+                key="q1_pol",
+            )
+            df_z = df_zones[df_zones["pollutant"] == pol_sel].nlargest(20, "avg_value").copy()
+            df_z["label"] = df_z["city"] + " — " + df_z["location_name"].fillna("?")
+            unit = df_z["unit"].iloc[0] if not df_z.empty else ""
+
+            col1, col2 = st.columns([3, 2])
+            with col1:
+                fig = px.bar(
+                    df_z.sort_values("avg_value"),
+                    x="avg_value", y="label",
+                    color="city", orientation="h",
+                    error_x=df_z.sort_values("avg_value")["p95_value"] - df_z.sort_values("avg_value")["avg_value"],
+                    labels={"avg_value": f"Moy. ({unit})", "label": "Station"},
+                    title=f"Top 20 stations — {POLLUTANT_LABELS.get(pol_sel, pol_sel)}",
+                    color_discrete_sequence=CITY_COLORS,
+                    height=500,
+                )
+                fig.update_layout(yaxis={"categoryorder": "total ascending"}, showlegend=False)
+                st.plotly_chart(fig, use_container_width=True)
+
+            with col2:
+                st.markdown("#### Par ville")
+                city_avg = (
+                    df_zones[df_zones["pollutant"] == pol_sel]
+                    .groupby("city", as_index=False)["avg_value"].mean().round(2)
+                )
+                fig2 = px.bar(
+                    city_avg.sort_values("avg_value", ascending=False),
+                    x="city", y="avg_value",
+                    color="avg_value",
+                    color_continuous_scale="Reds",
+                    labels={"avg_value": f"Moy. ({unit})", "city": "Ville"},
+                    text_auto=True,
+                )
+                fig2.update_layout(height=400, showlegend=False)
+                st.plotly_chart(fig2, use_container_width=True)
+
+    # ---- Q2 : variation journalière ------------------------------------------
+    with tab_q2:
+        st.markdown("### Variation journalière de la pollution")
+        st.caption("Concentration moyenne par heure de la journée (UTC).")
+
+        if df_daily.empty:
+            st.info("Pas de données.")
+        else:
+            city_sel = st.multiselect(
+                "Villes", cities_available, default=cities_available[:3], key="q2_cities"
+            )
+            pol_sel2 = st.selectbox(
+                "Polluant",
+                pollutants_available,
+                format_func=lambda p: POLLUTANT_LABELS.get(p, p),
+                key="q2_pol",
+            )
+            df_d = df_daily[
+                (df_daily["pollutant"] == pol_sel2) & (df_daily["city"].isin(city_sel))
+            ]
+            fig = px.line(
+                df_d, x="hour", y="avg_value", color="city",
+                markers=True,
+                labels={"hour": "Heure (UTC)", "avg_value": "Concentration moy.", "city": "Ville"},
+                title=f"Profil journalier — {POLLUTANT_LABELS.get(pol_sel2, pol_sel2)}",
+                color_discrete_sequence=CITY_COLORS,
+            )
+            fig.update_layout(height=420)
+            st.plotly_chart(fig, use_container_width=True)
+
+            st.markdown("#### Heatmap heure × ville")
+            pivot = df_d.pivot_table(index="hour", columns="city", values="avg_value", aggfunc="mean")
+            fig2 = px.imshow(
+                pivot,
+                color_continuous_scale="YlOrRd",
+                labels={"x": "Ville", "y": "Heure", "color": "Concentration"},
+                title="Heatmap concentration / heure",
+                aspect="auto",
+            )
+            fig2.update_layout(height=400)
+            st.plotly_chart(fig2, use_container_width=True)
+
+    # ---- Q3 : polluants dominants --------------------------------------------
+    with tab_q3:
+        st.markdown("### Polluants dominants par ville")
+        st.caption("Classement par concentration moyenne (unités normalisées par polluant).")
+
+        if df_ranking.empty:
+            st.info("Pas de données.")
+        else:
+            col1, col2 = st.columns(2)
+
+            with col1:
+                city_r = st.selectbox("Ville", cities_available, key="q3_city")
+                df_r = df_ranking[df_ranking["city"] == city_r].copy()
+                df_r["pol_label"] = df_r["pollutant"].map(POLLUTANT_LABELS).fillna(df_r["pollutant"])
+                fig = px.bar(
+                    df_r.sort_values("rank"),
+                    x="pol_label", y="avg_value",
+                    color="pol_label",
+                    text="avg_value",
+                    labels={"avg_value": "Conc. moy.", "pol_label": "Polluant"},
+                    title=f"Ranking polluants — {city_r}",
+                    color_discrete_sequence=px.colors.qualitative.Set1,
+                )
+                fig.update_traces(texttemplate="%{text:.1f}", textposition="outside")
+                fig.update_layout(showlegend=False, height=420)
+                st.plotly_chart(fig, use_container_width=True)
+
+            with col2:
+                st.markdown("#### Comparaison inter-villes")
+                df_all = df_ranking.copy()
+                df_all["pol_label"] = df_all["pollutant"].map(POLLUTANT_LABELS).fillna(df_all["pollutant"])
+                pol_r = st.selectbox(
+                    "Polluant",
+                    pollutants_available,
+                    format_func=lambda p: POLLUTANT_LABELS.get(p, p),
+                    key="q3_pol",
+                )
+                df_pr = df_all[df_all["pollutant"] == pol_r].sort_values("avg_value", ascending=False)
+                fig2 = px.bar(
+                    df_pr, x="city", y="avg_value",
+                    color="avg_value",
+                    color_continuous_scale="Oranges",
+                    labels={"avg_value": "Conc. moy.", "city": "Ville"},
+                    title=f"{POLLUTANT_LABELS.get(pol_r, pol_r)} — comparaison villes",
+                    text_auto=".1f",
+                )
+                fig2.update_layout(height=420)
+                st.plotly_chart(fig2, use_container_width=True)
+
+    # ---- Q4 : épisodes anormaux -----------------------------------------------
+    with tab_q4:
+        st.markdown("### Épisodes de pollution anormale")
+        st.caption("Z-score > 2σ par rapport à la baseline historique (30 jours).")
+
+        if df_anomaly.empty:
+            st.success("✅ Aucun épisode anormal détecté sur la période.")
+        else:
+            city_f = st.multiselect(
+                "Villes", cities_available, default=cities_available, key="q4_cities"
+            )
+            pol_f = st.multiselect(
+                "Polluants", pollutants_available,
+                default=pollutants_available,
+                format_func=lambda p: POLLUTANT_LABELS.get(p, p),
+                key="q4_pols",
+            )
+            df_a = df_anomaly[
+                df_anomaly["city"].isin(city_f) & df_anomaly["pollutant"].isin(pol_f)
+            ].copy()
+
+            col1, col2 = st.columns([2, 1])
+
+            with col1:
+                if not df_a.empty:
+                    top_eps = df_a.nlargest(25, "z_score").copy()
+                    top_eps["label"] = top_eps["city"] + " / " + top_eps["location_name"].fillna("?")
+                    top_eps["pol_label"] = top_eps["pollutant"].map(POLLUTANT_LABELS).fillna(top_eps["pollutant"])
+                    fig = px.scatter(
+                        top_eps,
+                        x="timestamp", y="value",
+                        color="city", size="z_score",
+                        symbol="pol_label",
+                        hover_data=["location_name", "z_score", "avg_baseline"],
+                        labels={"value": "Concentration", "timestamp": "Date/Heure"},
+                        title="Top épisodes par z-score",
+                        color_discrete_sequence=CITY_COLORS,
+                    )
+                    fig.update_layout(height=450)
+                    st.plotly_chart(fig, use_container_width=True)
+
+            with col2:
+                cnt = df_a.groupby(["city", "pollutant"], as_index=False).size().rename(columns={"size": "nb"})
+                cnt["pol_label"] = cnt["pollutant"].map(POLLUTANT_LABELS).fillna(cnt["pollutant"])
+                fig2 = px.bar(
+                    cnt, x="city", y="nb", color="pol_label",
+                    barmode="stack",
+                    labels={"nb": "Nb épisodes", "city": "Ville", "pol_label": "Polluant"},
+                    title="Épisodes / ville / polluant",
+                    color_discrete_sequence=px.colors.qualitative.Set1,
+                )
+                fig2.update_layout(height=450)
+                st.plotly_chart(fig2, use_container_width=True)
+
+            st.markdown("#### Tableau des épisodes")
+            disp = {
+                "city": "Ville", "location_name": "Station",
+                "pollutant": "Polluant", "timestamp": "Date/Heure",
+                "value": "Valeur", "unit": "Unité",
+                "z_score": "Z-score", "anomaly_type": "Type",
+            }
+            avail = [c for c in disp if c in df_a.columns]
+            st.dataframe(
+                df_a[avail].rename(columns={c: disp[c] for c in avail})
+                .sort_values("Z-score", ascending=False)
+                .reset_index(drop=True),
+                use_container_width=True,
+                height=350,
+            )
 
 
 def _render_weather_page() -> None:
@@ -517,7 +777,7 @@ if selected_key:
 
 page = st.sidebar.radio(
     "Module",
-    ["🚲 CityBike", "🌦️ Météo"],
+    ["🚲 CityBike", "🌦️ Météo", "🏭 Pollution IOT"],
     label_visibility="collapsed",
 )
 
@@ -558,6 +818,10 @@ if not df_usage.empty and not df_geo.empty:
 
 if page == "🌦️ Météo":
     _render_weather_page()
+    st.stop()
+
+if page == "🏭 Pollution IOT":
+    _render_iot_page()
     st.stop()
 
 tab_map, tab_usage, tab_supply, tab_critical, tab_temporal = st.tabs(
