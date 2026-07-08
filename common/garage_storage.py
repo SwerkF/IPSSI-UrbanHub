@@ -59,8 +59,24 @@ def upload_file(local_path: str, s3_key: str) -> Tuple[bool, str]:
     try:
         client.upload_file(local_path, bucket, s3_key)
         return True, ""
-    except Exception as e:  # pragma: no cover - logging seulement
+    except Exception as e:
         return False, str(e)
+
+
+def upload_directory(local_dir: str, s3_prefix: str) -> Tuple[int, int]:
+    successes, failures = 0, 0
+    for root, _, files in os.walk(local_dir):
+        for fname in files:
+            local_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(local_path, local_dir)
+            s3_key = f"{s3_prefix.rstrip('/')}/{rel_path.replace(os.sep, '/')}"
+            ok, err = upload_file(local_path, s3_key)
+            if ok:
+                successes += 1
+            else:
+                failures += 1
+                print(f"  échec upload {local_path} -> {s3_key} : {err}")
+    return successes, failures
 
 
 def download_object_to_file(s3_key: str, local_path: str) -> None:
@@ -106,4 +122,3 @@ def list_object_keys(prefix: str) -> List[str]:
                 keys.append(key)
 
     return keys
-

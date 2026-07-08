@@ -1,5 +1,9 @@
 .env
+*.pyc
+__pycache__/
+data/
 logs/
 plugins/
-__pycache__/
-*.pyc
+*.log
+.DS_Store
+*.parquet

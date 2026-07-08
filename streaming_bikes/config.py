@@ -1,0 +1,15 @@
+CITY_NETWORKS = {
+    "Lyon": "velov",
+    "Paris": "velib",
+    "Marseille": "le-velo",
+    "Strasbourg": "velhop",
+    "Lille": "vlille",
+    "Bordeaux": "v3-bordeaux",
+    "Rennes": "le-velo-star"
+}
+
+API_BASE_URL = "https://api.citybik.es/v2/networks"
+
+BRONZE_PREFIX = "bronze/city-bike"
+SILVER_PREFIX = "silver/city-bike"
+GOLD_PREFIX = "gold/city-bike"
