@@ -68,7 +68,7 @@ def read_parquet(key: str) -> pd.DataFrame:
     return pd.read_parquet(io.BytesIO(obj["Body"].read()))
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=30)
 def list_snapshots(metric: str) -> List[str]:
     prefix = f"{GOLD_PREFIX}/{metric}/"
     keys = [k for k in _list_keys(prefix) if k.endswith(".parquet")]
@@ -142,8 +142,14 @@ if st.sidebar.button("🔄 Rafraîchir", use_container_width=True):
     st.cache_data.clear()
     st.rerun()
 
+auto_refresh = st.sidebar.toggle("Auto-refresh (30s)", value=True)
+
 st.sidebar.markdown("---")
 st.sidebar.caption("Les données sont mises à jour toutes les 5 min via Airflow.")
+
+if auto_refresh:
+    from streamlit_autorefresh import st_autorefresh
+    st_autorefresh(interval=30_000, key="auto_refresh_counter")
 
 # ---------------------------------------------------------------------------
 # Charger les données
