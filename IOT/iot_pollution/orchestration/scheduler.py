@@ -72,7 +72,7 @@ class PollutionScheduler:
                 cleaner = SilverCleaner()
                 df_clean = cleaner.clean(df_raw)
                 if not df_clean.empty:
-                    cleaner.store_silver(df_clean)
+                    cleaner.store_silver_by_year_city(df_clean)
 
             logger.success(f"[{datetime.now().strftime('%H:%M:%S')}] Job terminé.")
 

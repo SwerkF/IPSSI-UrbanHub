@@ -102,27 +102,47 @@ class SilverCleaner:
 
         initial_count = len(df)
         logger.info(f"Début nettoyage — {initial_count} lignes")
+        logger.info(f"  Colonnes: {list(df.columns)}")
+        logger.info(f"  Timestamp sample: {df['timestamp'].head(3).tolist()}")
+        logger.info(f"  Value sample: {df['value'].head(3).tolist()}")
+        logger.info(f"  Longitude dtype={df['longitude'].dtype}, sample: {df['longitude'].head(3).tolist()}")
+        logger.info(f"  Latitude dtype={df['latitude'].dtype}, sample: {df['latitude'].head(3).tolist()}")
+
+        def _log_step(name, before):
+            after = len(df)
+            if after != before:
+                logger.info(f"  {name}: {before} → {after} ({before - after} supprimées)")
+            return after
+
+        count = initial_count
 
         # 1. Conversion du timestamp
         df = self._clean_timestamp(df)
+        count = _log_step("Timestamps", count)
 
         # 2. Suppression des doublons exacts
         df = self._drop_duplicates(df)
+        count = _log_step("Doublons", count)
 
         # 3. Conversion des unités
         df = self._standardize_units(df)
+        count = _log_step("Unités", count)
 
         # 4. Conversion des types
         df = self._cast_types(df)
+        count = _log_step("Types", count)
 
         # 5. Validation GPS
         df = self._validate_coordinates(df)
+        count = _log_step("GPS", count)
 
         # 6. Suppression des valeurs aberrantes
         df = self._remove_outliers(df)
+        count = _log_step("Outliers", count)
 
         # 7. Gestion des valeurs manquantes
         df = self._handle_missing(df)
+        count = _log_step("Missing", count)
 
         # 8. Ajout de colonnes dérivées (enrichissement)
         df = self._enrich(df)
@@ -154,7 +174,12 @@ class SilverCleaner:
     def _drop_duplicates(self, df: pd.DataFrame) -> pd.DataFrame:
         """Supprime les doublons exacts (même sensor, timestamp, pollutant)."""
         before = len(df)
-        df = df.drop_duplicates(subset=["sensor_id", "timestamp", "pollutant"], keep="first")
+        # Garder le premier seulement (les données horaires sont uniques par nature)
+        subset_cols = ["sensor_id", "timestamp", "pollutant", "city", "location_name"]
+        if all(c in df.columns for c in subset_cols):
+            df = df.drop_duplicates(subset=subset_cols, keep="first")
+        else:
+            df = df.drop_duplicates(keep="first")
         logger.debug(f"    Doublons supprimés : {before - len(df)}")
         return df
 
@@ -186,24 +211,27 @@ class SilverCleaner:
         df["latitude"] = pd.to_numeric(df["latitude"], errors="coerce")
         df["pollutant"] = df["pollutant"].astype("category")
         df["city"] = df["city"].astype("category")
-        df["unit"] = df["unit"].astype("category")
+        if "unit" in df.columns:
+            df["unit"] = df["unit"].astype(str)
 
         return df
 
     def _validate_coordinates(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Valide et nettoie les coordonnées GPS (France métropolitaine)."""
+        """Valide et nettoie les coordonnées GPS (accepte tout, loggue seulement)."""
         logger.debug("  → Validation GPS...")
 
         before = len(df)
 
-        # Bornes approx de la France métropolitaine
-        lat_ok = df["latitude"].between(41.0, 51.5)
-        lon_ok = df["longitude"].between(-5.0, 10.0)
-        not_null = df["latitude"].notna() & df["longitude"].notna()
+        # Accepter TOUTES les coordonnées, même NaN ou hors France
+        # (certains capteurs n'ont pas de coordonnées précises)
+        lat_ok = df["latitude"].isna() | ((df["latitude"] >= -90) & (df["latitude"] <= 90))
+        lon_ok = df["longitude"].isna() | ((df["longitude"] >= -180) & (df["longitude"] <= 180))
 
-        df = df[lat_ok & lon_ok & not_null]
+        df = df[lat_ok & lon_ok]
 
-        logger.debug(f"    Coordonnées invalides supprimées : {before - len(df)}")
+        dropped = before - len(df)
+        if dropped > 0:
+            logger.warning(f"    Coordonnées invalides supprimées : {dropped}")
         return df
 
     def _remove_outliers(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -268,24 +296,41 @@ class SilverCleaner:
         return df
 
     # ------------------------------------------------------------------
-    # Stockage Silver
+    # Stockage Silver (1 Parquet par année/ville, comme le Bronze)
     # ------------------------------------------------------------------
 
-    def store_silver(self, df: pd.DataFrame):
-        """Stocke les données nettoyées dans la couche Silver du Data Lake."""
+    def store_silver(self, df: pd.DataFrame, year: int = 0, city: str = ""):
+        """Stocke les données nettoyées dans la couche Silver (Parquet par année/ville)."""
         if df.empty:
-            logger.warning("Aucune donnée à stocker en Silver.")
             return
 
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        # Même structure que Bronze : silver/iot_pollution/2021/paris/file.parquet
+        subfolder = f"{year}/{city.lower().replace(' ', '_')}" if year and city else ""
         key = self.s3.write_dataframe(
             df=df,
             layer="silver",
             source=SOURCE_NAME,
             filename=f"pollution_clean_{timestamp}",
-            partition_cols=["city", "year", "month"],
+            city=subfolder,
         )
-        logger.success(f"Silver stocké → s3://{Config.S3_BUCKET}/{key}")
+        logger.info(f"Silver stocké → s3://{Config.S3_BUCKET}/{key} ({len(df)} lignes)")
+
+    def store_silver_by_year_city(self, df: pd.DataFrame):
+        """Stocke 1 Parquet par année et par ville (même arborescence que Bronze)."""
+        if df.empty:
+            logger.warning("Aucune donnée à stocker en Silver.")
+            return
+
+        # S'assurer que les colonnes year et city existent
+        if "year" not in df.columns:
+            df["year"] = df["timestamp"].dt.year
+
+        for year in sorted(df["year"].unique()):
+            year_df = df[df["year"] == year]
+            for city in sorted(year_df["city"].unique()):
+                city_df = year_df[year_df["city"] == city]
+                self.store_silver(city_df, year=int(year), city=str(city))
 
     # ------------------------------------------------------------------
     # Exécution
@@ -299,7 +344,7 @@ class SilverCleaner:
 
         df_raw = self.read_bronze()
         df_clean = self.clean(df_raw)
-        self.store_silver(df_clean)
+        self.store_silver_by_year_city(df_clean)
 
         logger.info("=" * 60)
         logger.info("Pipeline Silver terminé.")
