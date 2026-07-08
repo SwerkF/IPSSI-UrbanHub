@@ -22,12 +22,13 @@ load_dotenv()
 BUCKET = os.environ.get("IPSSI_S3_BUCKET", "ipssi-datalake")
 GOLD_PREFIX = "gold/city-bike"
 SILVER_PREFIX = "silver/city-bike"
+WEATHER_GOLD_PREFIX = "gold/batch_weather"
 
 CITY_COLORS = px.colors.qualitative.Set2
 
 st.set_page_config(
-    page_title="CityBike Dashboard",
-    page_icon="🚲",
+    page_title="UrbanHub Dashboard",
+    page_icon="🏙️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -84,6 +85,15 @@ def load_latest_gold(metric: str, key: Optional[str] = None) -> pd.DataFrame:
     return read_parquet(target)
 
 
+@st.cache_data(ttl=3600)
+def load_weather_gold(metric: str) -> pd.DataFrame:
+    key = f"{WEATHER_GOLD_PREFIX}/{metric}.parquet"
+    try:
+        return read_parquet(key)
+    except Exception:
+        return pd.DataFrame()
+
+
 @st.cache_data(ttl=60)
 def load_silver_all_cities(snapshot_key_prefix: str) -> pd.DataFrame:
     """Charge et concatène tous les silver de la tranche horaire sélectionnée."""
@@ -115,6 +125,311 @@ def _kpi(col, label: str, value: str, delta: Optional[str] = None) -> None:
 
 def _no_data() -> None:
     st.info("Aucune donnée disponible pour cette tranche. Lance le DAG Airflow d'abord.", icon="ℹ️")
+
+
+def _no_weather_data() -> None:
+    st.info(
+        "Aucune donnée météo disponible. "
+        "Lance le DAG **weather_batch_pipeline** depuis l'interface Airflow (http://localhost:8080).",
+        icon="🌦️",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Page Météo
+# ---------------------------------------------------------------------------
+
+
+def _render_weather_page() -> None:
+    df_seasonal = load_weather_gold("seasonal_temperature")
+    df_anomalies = load_weather_gold("anomalies")
+    df_corr = load_weather_gold("visibility_correlation")
+    df_extreme = load_weather_gold("extreme_days")
+    df_daily = load_weather_gold("daily_weather")
+
+    if df_seasonal.empty:
+        _no_weather_data()
+        return
+
+    # KPIs météo
+    years_available = sorted(df_seasonal["year"].unique()) if "year" in df_seasonal.columns else []
+    cities_available = sorted(df_seasonal["city"].unique()) if "city" in df_seasonal.columns else []
+    nb_anomalies = int(df_anomalies["is_anomaly"].sum()) if not df_anomalies.empty and "is_anomaly" in df_anomalies.columns else 0
+    nb_extreme_days = len(df_extreme) if not df_extreme.empty else 0
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("📅 Années couvertes", f"{min(years_available)} → {max(years_available)}" if years_available else "—")
+    c2.metric("🏙️ Villes", str(len(cities_available)))
+    c3.metric("🌡️ Anomalies détectées", str(nb_anomalies))
+    c4.metric("⛈️ Jours extrêmes", str(nb_extreme_days))
+    st.divider()
+
+    tab_q3, tab_q1, tab_q2, tab_q4 = st.tabs([
+        "🌡️ Q3 — Évolution saisonnière",
+        "🔴 Q1 — Anomalies",
+        "👁️ Q2 — Corrélation visibilité",
+        "⛈️ Q4 — Jours extrêmes",
+    ])
+
+    # ---- Q3 : évolution saisonnière ----------------------------------------
+    with tab_q3:
+        st.markdown("### Évolution saisonnière de la température")
+        st.caption("Température moyenne mensuelle par ville et par année (source NOAA ISD).")
+
+        if df_seasonal.empty:
+            _no_weather_data()
+        else:
+            city_filter = st.multiselect(
+                "Villes",
+                options=cities_available,
+                default=cities_available,
+                key="q3_cities",
+            )
+            df_s = df_seasonal[df_seasonal["city"].isin(city_filter)].copy()
+            df_s["period"] = (
+                df_s["year"].astype(str) + "-" + df_s["month"].astype(str).str.zfill(2)
+            )
+            df_s = df_s.sort_values("period")
+
+            fig = px.line(
+                df_s,
+                x="period",
+                y="avg_temperature",
+                color="city",
+                facet_col="city",
+                facet_col_wrap=3,
+                labels={"avg_temperature": "Temp. moy. (°C)", "period": "Mois"},
+                title="Température moyenne mensuelle par ville",
+                color_discrete_sequence=CITY_COLORS,
+                height=600,
+            )
+            fig.update_xaxes(tickangle=45, nticks=12)
+            fig.update_layout(showlegend=False)
+            st.plotly_chart(fig, use_container_width=True)
+
+            st.markdown("#### Comparaison inter-annuelle")
+            year_sel = st.selectbox(
+                "Choisir une année",
+                options=sorted(years_available, reverse=True),
+                key="q3_year",
+            )
+            df_yr = df_s[df_s["year"] == year_sel]
+            month_names = {1: "Jan", 2: "Fév", 3: "Mar", 4: "Avr", 5: "Mai", 6: "Jun",
+                           7: "Jul", 8: "Aoû", 9: "Sep", 10: "Oct", 11: "Nov", 12: "Déc"}
+            df_yr = df_yr.copy()
+            df_yr["month_name"] = df_yr["month"].map(month_names)
+            fig2 = px.line(
+                df_yr.sort_values("month"),
+                x="month_name",
+                y="avg_temperature",
+                color="city",
+                markers=True,
+                error_y=df_yr.sort_values("month")["max_temperature"] - df_yr.sort_values("month")["avg_temperature"],
+                error_y_minus=df_yr.sort_values("month")["avg_temperature"] - df_yr.sort_values("month")["min_temperature"],
+                labels={"avg_temperature": "Temp. (°C)", "month_name": "Mois"},
+                title=f"Profil saisonnier {year_sel} — barres d'erreur min/max",
+                color_discrete_sequence=CITY_COLORS,
+            )
+            st.plotly_chart(fig2, use_container_width=True)
+
+    # ---- Q1 : anomalies -------------------------------------------------------
+    with tab_q1:
+        st.markdown("### Anomalies météorologiques")
+        st.caption(
+            "Un mois est considéré **anormal** si sa température moyenne s'écarte de plus de **2σ** "
+            "par rapport à la baseline historique du même mois."
+        )
+
+        if df_anomalies.empty:
+            _no_weather_data()
+        else:
+            city_filter_a = st.multiselect(
+                "Villes",
+                options=cities_available,
+                default=cities_available,
+                key="q1_cities",
+            )
+            df_a = df_anomalies[df_anomalies["city"].isin(city_filter_a)].copy()
+
+            # Heatmap z-score : lignes = année, colonnes = mois, facette = ville
+            month_names_short = {1: "Jan", 2: "Fév", 3: "Mar", 4: "Avr", 5: "Mai",
+                                  6: "Jun", 7: "Jul", 8: "Aoû", 9: "Sep", 10: "Oct",
+                                  11: "Nov", 12: "Déc"}
+            df_a["month_label"] = df_a["month"].map(month_names_short)
+
+            for city in city_filter_a:
+                df_city = df_a[df_a["city"] == city]
+                if df_city.empty:
+                    continue
+                pivot = df_city.pivot_table(
+                    index="year", columns="month", values="z_score", aggfunc="mean"
+                )
+                pivot.columns = [month_names_short.get(int(c), str(c)) for c in pivot.columns]
+                fig = px.imshow(
+                    pivot,
+                    color_continuous_scale="RdBu_r",
+                    color_continuous_midpoint=0,
+                    zmin=-3, zmax=3,
+                    labels={"color": "Z-score", "x": "Mois", "y": "Année"},
+                    title=f"Anomalies de température — {city}",
+                    aspect="auto",
+                )
+                fig.update_layout(height=300)
+                st.plotly_chart(fig, use_container_width=True)
+
+            st.markdown("#### Liste des mois anomaux")
+            df_anom_only = df_a[df_a["is_anomaly"]].copy()
+            if df_anom_only.empty:
+                st.success("Aucune anomalie détectée.")
+            else:
+                st.dataframe(
+                    df_anom_only[["city", "year", "month", "avg_temperature", "baseline_avg", "z_score", "anomaly_type"]]
+                    .rename(columns={
+                        "city": "Ville", "year": "Année", "month": "Mois",
+                        "avg_temperature": "Temp. moy. (°C)", "baseline_avg": "Baseline (°C)",
+                        "z_score": "Z-score", "anomaly_type": "Type",
+                    })
+                    .sort_values("Z-score", key=lambda s: s.abs(), ascending=False)
+                    .reset_index(drop=True),
+                    use_container_width=True,
+                )
+
+    # ---- Q2 : corrélation visibilité ------------------------------------------
+    with tab_q2:
+        st.markdown("### Corrélation entre conditions météo et visibilité")
+        st.caption(
+            "Coefficient de corrélation de Pearson entre la visibilité et chaque variable météo, par ville. "
+            "Proche de **-1** = forte corrélation négative, **+1** = positive."
+        )
+
+        if df_corr.empty:
+            _no_weather_data()
+        else:
+            pivot_corr = df_corr.pivot_table(
+                index="city", columns="feature", values="correlation"
+            )
+            feature_labels = {
+                "temperature": "Température",
+                "pressure": "Pression",
+                "wind_speed": "Vent",
+                "precipitation": "Précipitations",
+            }
+            pivot_corr.columns = [feature_labels.get(c, c) for c in pivot_corr.columns]
+
+            fig = px.imshow(
+                pivot_corr,
+                color_continuous_scale="RdBu",
+                color_continuous_midpoint=0,
+                zmin=-1, zmax=1,
+                labels={"color": "Corrélation", "x": "Variable", "y": "Ville"},
+                title="Matrice de corrélation Météo ↔ Visibilité",
+                text_auto=".2f",
+                aspect="auto",
+            )
+            fig.update_layout(height=400)
+            st.plotly_chart(fig, use_container_width=True)
+
+            st.markdown("#### Interprétation")
+            col1, col2 = st.columns(2)
+            with col1:
+                if not df_corr.empty:
+                    best = df_corr.loc[df_corr["correlation"].abs().idxmax()]
+                    direction = "augmente" if best["correlation"] > 0 else "diminue"
+                    st.info(
+                        f"**Corrélation la plus forte** : dans la ville de **{best['city']}**, "
+                        f"quand **{feature_labels.get(best['feature'], best['feature'])}** monte, "
+                        f"la visibilité **{direction}** "
+                        f"(r = {best['correlation']:.2f})."
+                    )
+            with col2:
+                neg = df_corr[df_corr["correlation"] < -0.3]
+                if not neg.empty:
+                    st.warning(
+                        f"**{len(neg)}** combinaison(s) ville/variable montrent une corrélation "
+                        f"négative significative (r < -0.3) avec la visibilité."
+                    )
+
+    # ---- Q4 : jours extrêmes --------------------------------------------------
+    with tab_q4:
+        st.markdown("### Jours aux conditions météorologiques extrêmes")
+        st.caption(
+            "Seuils : Temp. > 35°C (canicule), Temp. < -10°C (grand froid), "
+            "Vent > 20 m/s (tempête), Précipitations > 50 mm/j (pluie extrême)."
+        )
+
+        if df_extreme.empty:
+            st.success("✅ Aucun jour extrême enregistré dans les données disponibles.")
+        else:
+            city_filter_e = st.multiselect(
+                "Villes",
+                options=cities_available,
+                default=cities_available,
+                key="q4_cities",
+            )
+            df_e = df_extreme[df_extreme["city"].isin(city_filter_e)].copy()
+
+            col1, col2 = st.columns(2)
+
+            with col1:
+                counts = (
+                    df_e.assign(
+                        canicule=df_e.get("is_heat_wave", False),
+                        grand_froid=df_e.get("is_freeze", False),
+                        tempête=df_e.get("is_storm", False),
+                        pluie_extrême=df_e.get("is_heavy_rain", False),
+                    )[["city", "canicule", "grand_froid", "tempête", "pluie_extrême"]]
+                    .melt(id_vars="city", var_name="Type", value_name="count")
+                    .query("count == True")
+                    .groupby(["city", "Type"], as_index=False)
+                    .size()
+                    .rename(columns={"size": "Nombre de jours"})
+                )
+                fig = px.bar(
+                    counts,
+                    x="city",
+                    y="Nombre de jours",
+                    color="Type",
+                    barmode="group",
+                    title="Jours extrêmes par ville et type",
+                    color_discrete_sequence=["#e74c3c", "#3498db", "#95a5a6", "#9b59b6"],
+                )
+                st.plotly_chart(fig, use_container_width=True)
+
+            with col2:
+                if not df_daily.empty:
+                    df_d = df_daily[df_daily["city"].isin(city_filter_e)].copy()
+                    df_d["date"] = pd.to_datetime(df_d["date"])
+                    df_d["year"] = df_d["date"].dt.year
+                    yearly_extreme = (
+                        df_d[df_d["is_extreme"]].groupby(["city", "year"]).size().reset_index(name="nb_jours")
+                    )
+                    fig2 = px.line(
+                        yearly_extreme,
+                        x="year",
+                        y="nb_jours",
+                        color="city",
+                        markers=True,
+                        title="Évolution du nombre de jours extrêmes/an",
+                        labels={"nb_jours": "Jours extrêmes", "year": "Année"},
+                        color_discrete_sequence=CITY_COLORS,
+                    )
+                    st.plotly_chart(fig2, use_container_width=True)
+
+            st.markdown("#### Détail des jours extrêmes")
+            display_cols = {
+                "city": "Ville", "date": "Date",
+                "max_temperature": "Temp. max (°C)", "min_temperature": "Temp. min (°C)",
+                "max_wind_speed": "Vent max (m/s)", "total_precipitation": "Précip. (mm)",
+            }
+            available = [c for c in display_cols if c in df_e.columns]
+            st.dataframe(
+                df_e[available]
+                .rename(columns={c: display_cols[c] for c in available})
+                .sort_values("Date" if "Date" in df_e.rename(columns=display_cols).columns else available[1], ascending=False)
+                .reset_index(drop=True),
+                use_container_width=True,
+                height=350,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +515,20 @@ if selected_key:
 # Header
 # ---------------------------------------------------------------------------
 
-st.title("🚲 CityBike — Dashboard temps réel")
-st.caption(f"Tranche sélectionnée : **{selected_label}**")
+page = st.sidebar.radio(
+    "Module",
+    ["🚲 CityBike", "🌦️ Météo"],
+    label_visibility="collapsed",
+)
+
+st.sidebar.markdown("---")
+
+if page == "🚲 CityBike":
+    st.title("🚲 CityBike — Dashboard temps réel")
+    st.caption(f"Tranche sélectionnée : **{selected_label}**")
+else:
+    st.title("🌦️ Météo — Analyse historique NOAA")
+    st.caption("Données NOAA ISD · 5 ans · 7 villes françaises")
 st.divider()
 
 # ---------------------------------------------------------------------------
@@ -228,6 +555,10 @@ if not df_usage.empty and not df_geo.empty:
 # ---------------------------------------------------------------------------
 # Tabs
 # ---------------------------------------------------------------------------
+
+if page == "🌦️ Météo":
+    _render_weather_page()
+    st.stop()
 
 tab_map, tab_usage, tab_supply, tab_critical, tab_temporal = st.tabs(
     ["🗺️ Carte", "📊 Utilisation", "🏙️ Offre par ville", "⚠️ Stations critiques", "📈 Évolution"]
