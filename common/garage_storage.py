@@ -1,4 +1,6 @@
 import os
+from typing import List, Tuple
+
 from dotenv import load_dotenv
 import boto3
 from botocore.config import Config
@@ -20,12 +22,13 @@ def _get_env(name: str) -> str:
         raise EnvironmentError(
             f"Variable d'environnement {name} manquante. "
             f"Copie .env.example en .env, renseigne les valeurs, et charge-le "
-            f"(voir README) avant d'exécuter ce script."
+            f"avant d'exécuter Airflow."
         )
     return val
 
 
 _client = None
+
 
 def get_s3_client():
     global _client
@@ -50,7 +53,7 @@ def get_bucket() -> str:
     return _get_env("IPSSI_S3_BUCKET")
 
 
-def upload_file(local_path: str, s3_key: str) -> tuple[bool, str]:
+def upload_file(local_path: str, s3_key: str) -> Tuple[bool, str]:
     client = get_s3_client()
     bucket = get_bucket()
     try:
@@ -60,7 +63,7 @@ def upload_file(local_path: str, s3_key: str) -> tuple[bool, str]:
         return False, str(e)
 
 
-def upload_directory(local_dir: str, s3_prefix: str) -> tuple[int, int]:
+def upload_directory(local_dir: str, s3_prefix: str) -> Tuple[int, int]:
     successes, failures = 0, 0
     for root, _, files in os.walk(local_dir):
         for fname in files:
@@ -74,3 +77,48 @@ def upload_directory(local_dir: str, s3_prefix: str) -> tuple[int, int]:
                 failures += 1
                 print(f"  échec upload {local_path} -> {s3_key} : {err}")
     return successes, failures
+
+
+def download_object_to_file(s3_key: str, local_path: str) -> None:
+    client = get_s3_client()
+    bucket = get_bucket()
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    client.download_file(bucket, s3_key, local_path)
+
+
+def upload_fileobj(file_obj, s3_key: str) -> None:
+    client = get_s3_client()
+    bucket = get_bucket()
+    client.upload_fileobj(file_obj, bucket, s3_key)
+
+
+def list_common_prefixes(prefix: str, delimiter: str = "/") -> List[str]:
+    client = get_s3_client()
+    bucket = get_bucket()
+    paginator = client.get_paginator("list_objects_v2")
+    page_iterator = paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter=delimiter)
+
+    prefixes: List[str] = []
+    for page in page_iterator:
+        for item in page.get("CommonPrefixes", []):
+            value = item.get("Prefix")
+            if value:
+                prefixes.append(value)
+
+    return prefixes
+
+
+def list_object_keys(prefix: str) -> List[str]:
+    client = get_s3_client()
+    bucket = get_bucket()
+    paginator = client.get_paginator("list_objects_v2")
+    page_iterator = paginator.paginate(Bucket=bucket, Prefix=prefix)
+
+    keys: List[str] = []
+    for page in page_iterator:
+        for item in page.get("Contents", []):
+            key = item.get("Key")
+            if key:
+                keys.append(key)
+
+    return keys

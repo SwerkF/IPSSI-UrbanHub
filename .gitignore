@@ -1,8 +1,10 @@
 .env
+.cursor/
 *.pyc
 __pycache__/
 data/
 logs/
+plugins/
 *.log
 .DS_Store
 *.parquet

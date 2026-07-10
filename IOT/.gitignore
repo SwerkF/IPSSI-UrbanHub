@@ -1,0 +1,55 @@
+# ============================================================
+# UrbanHub - Git Ignore
+# ============================================================
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# --- Environnement virtuel ---
+venv/
+.venv/
+env/
+.env
+
+# --- IDE ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+# --- Données locales ---
+data/
+*.csv
+*.parquet
+*.json
+!sample*.json
+
+# --- Sorties ---
+output/
+*.png
+*.jpg
+!sample*.png
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+
+# --- Logs ---
+*.log
+logs/
+
+# --- Secrets (sauf le .env.example) ---
+.env
+credentials/
+*.pem
+*.key
