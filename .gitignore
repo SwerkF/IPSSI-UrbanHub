@@ -1,4 +1,5 @@
 .env
+.cursor/
 *.pyc
 __pycache__/
 data/

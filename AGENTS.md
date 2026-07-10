@@ -10,14 +10,14 @@
 ## Learned Workspace Facts
 
 - Projet data pipeline Python/Airflow orchestré via Docker Compose (LocalExecutor + Postgres).
-- Deux DAGs actifs : `citybikes_bronze_silver_gold` (schedule `*/5 * * * *`, fetch API CityBikes → bronze → silver → gold) et `weather_batch_pipeline` (schedule `@yearly`, NOAA ISD → bronze → silver → gold météo).
-- Le DAG `citybikes_bronze_silver_gold` fetch directement l'API `https://api.citybik.es/v2/networks` ; le cron séparé `streaming_bikes/` est désormais redondant.
+- Trois DAGs actifs : `citybikes_bronze_silver_gold` (schedule `*/5 * * * *`), `weather_batch_pipeline` (schedule `@yearly`), `iot_pollution_pipeline` (schedule `0 * * * *`).
 - Villes couvertes : Lyon (velov), Paris (velib), Marseille (le-velo), Strasbourg (velhop), Lille (vlille), Bordeaux (v3-bordeaux), Rennes (le-velo-star).
 - Le stockage S3 utilise Garage (compatible S3, non AWS) : endpoint `https://s3.kreio.fr`, région `garage`.
-- Les variables d'environnement S3 sont : `IPSSI_S3_ENDPOINT`, `IPSSI_S3_ACCESS_KEY`, `IPSSI_S3_SECRET_KEY`, `IPSSI_S3_BUCKET`, `IPSSI_S3_REGION`.
-- Le bucket S3 s'appelle `ipssi-datalake`, structuré en couches bronze / silver / gold.
+- Variables S3 : `IPSSI_S3_ENDPOINT`, `IPSSI_S3_ACCESS_KEY`, `IPSSI_S3_SECRET_KEY`, `IPSSI_S3_BUCKET`, `IPSSI_S3_REGION` ; bucket : `ipssi-datalake` (couches bronze / silver / gold).
 - Chemins CityBike — bronze : `bronze/city-bike/<Ville>/<YYYY>/<MM>/<DD>/bikes_<YYYYMMDD_HHMMSS>.json` ; silver : `silver/city-bike/<Ville>/<YYYY>/<MM>/<DD>/<HH>/<MM>/stations.parquet` ; gold : `gold/city-bike/<metric>/<YYYY>/<MM>/<DD>/<HH>/<MM>.parquet`.
 - Chemins météo — silver : `silver/batch_weather/<station_id>/<YYYY>/<MM>/data.parquet` ; gold : `gold/batch_weather/<metric>.parquet` (fichier unique écrasé à chaque run).
-- Dashboard Streamlit (port 8501) intégré dans docker-compose comme service `dashboard` ; modules : CityBike (temps réel) et Météo (historique NOAA).
+- Chemins IOT pollution — bronze : `bronze/iot_pollution/<YYYY>/<city>/pollution_raw_<ts>.json` ; silver : `silver/iot_pollution/<YYYY>/<city>/pollution_clean_<ts>.parquet` ; gold : `gold/iot_pollution/<metric>.parquet`.
+- Dashboard Streamlit (port 8501) intégré dans docker-compose comme service `dashboard` ; modules : CityBike (temps réel), Météo (historique NOAA) et IOT Pollution.
 - Les utilitaires communs se trouvent dans `common/` à la racine du projet, monté dans Docker à `/opt/airflow/common`.
-- Le gestionnaire de paquets de l'utilisateur est `bun`, mais ce projet Python n'utilise pas bun (Docker + pip/requirements.txt).
+- OpenAQ v3 requiert une API key (`OPENAQ_API_KEY` dans `.env`) ; les paramètres `city=` et `country=` sont ignorés → utiliser `iso=FR` + filtre haversine local ; délai de publication des capteurs FR : 24-72 h → `FETCH_WINDOW_HOURS ≥ 72`.
+- Variables d'env du `.env` dans `docker-compose.yml` doivent être déclarées explicitement `VAR: ${VAR}` dans `environment:` — l'`env_file` dans les anchors YAML (`<<:`) est peu fiable ; pour recharger les variables d'env, utiliser `docker compose up -d --force-recreate` (pas `restart`).

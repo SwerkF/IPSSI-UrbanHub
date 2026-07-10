@@ -40,12 +40,26 @@ OPENAQ_BASE_URL = os.environ.get("OPENAQ_API_URL", "https://api.openaq.org/v3")
 OPENAQ_API_KEY = os.environ.get("OPENAQ_API_KEY", "")
 API_TIMEOUT = 30
 MAX_LOCATIONS_PER_CITY = 30
-FETCH_WINDOW_HOURS = 2  # chevauchement pour ne pas rater de mesures
+FETCH_WINDOW_HOURS = 72  # 72h pour couvrir le délai de publication des capteurs français
 
 TARGET_CITIES: List[str] = [
     "Paris", "Marseille", "Lyon", "Nice",
     "Strasbourg", "Lille", "Rennes", "Bordeaux",
 ]
+
+# Coordonnées des centres-villes pour la recherche géographique OpenAQ v3
+# (lat, lon) — rayon 25 km
+CITY_COORDS: Dict[str, Tuple[float, float]] = {
+    "Paris":      (48.8566,  2.3522),
+    "Marseille":  (43.2965,  5.3698),
+    "Lyon":       (45.7640,  4.8357),
+    "Nice":       (43.7102,  7.2620),
+    "Strasbourg": (48.5734,  7.7521),
+    "Lille":      (50.6292,  3.0573),
+    "Rennes":     (48.1173, -1.6778),
+    "Bordeaux":   (44.8378, -0.5792),
+}
+CITY_RADIUS_M = 50_000  # 50 km
 
 POLLUTANTS_MAP: Dict[str, str] = {
     "pm25": "pm2.5",
@@ -99,7 +113,8 @@ def _city_from_silver_key(key: str) -> str:
 
 def _api_get(endpoint: str, params: Optional[Dict] = None, retries: int = 4) -> Dict:
     url = f"{OPENAQ_BASE_URL.rstrip('/')}/{endpoint.lstrip('/')}"
-    headers = {"X-API-Key": OPENAQ_API_KEY} if OPENAQ_API_KEY else {}
+    _key = (OPENAQ_API_KEY or "").strip()
+    headers = {"X-API-Key": _key} if (_key and _key != "your-openaq-api-key") else {}
 
     for attempt in range(retries):
         try:
@@ -122,20 +137,61 @@ def _api_get(endpoint: str, params: Optional[Dict] = None, retries: int = 4) -> 
     return {}
 
 
-def _fetch_locations(city: str) -> List[Dict]:
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Distance en km entre deux points GPS (formule haversine)."""
+    import math
+    r = 6371.0
+    d_lat = math.radians(lat2 - lat1)
+    d_lon = math.radians(lon2 - lon1)
+    a = math.sin(d_lat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(d_lon / 2) ** 2
+    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _fetch_all_fr_stations() -> List[Dict]:
+    """Récupère toutes les stations OpenAQ françaises (iso=FR), paginées."""
     all_locs: List[Dict] = []
     page = 1
-    while len(all_locs) < MAX_LOCATIONS_PER_CITY:
-        data = _api_get("locations", {"country": "FR", "city": city, "limit": 100, "page": page})
+    while True:
+        data = _api_get("locations", {"iso": "FR", "limit": 100, "page": page})
         results = data.get("results", [])
         if not results:
             break
-        all_locs.extend(results)
+        # Garder uniquement les champs utiles pour limiter la taille XCom
+        for loc in results:
+            coords = loc.get("coordinates") or {}
+            sensors = [
+                {"id": s.get("id"), "param": (s.get("parameter") or {}).get("name", "").lower()}
+                for s in loc.get("sensors", [])
+            ]
+            all_locs.append({
+                "name": loc.get("name", "unknown"),
+                "lat":  coords.get("latitude"),
+                "lon":  coords.get("longitude"),
+                "sensors": sensors,
+            })
         if len(results) < 100:
             break
         page += 1
-        time.sleep(0.5)
-    return all_locs[:MAX_LOCATIONS_PER_CITY]
+        time.sleep(0.4)
+    LOGGER.info("Stations FR chargées : %d", len(all_locs))
+    return all_locs
+
+
+def _filter_locations_for_city(city: str, all_fr_locs: List[Dict]) -> List[Dict]:
+    """Filtre les stations françaises dans le rayon de la ville."""
+    city_coords = CITY_COORDS.get(city)
+    if not city_coords:
+        LOGGER.warning("Pas de coordonnées pour %s — skip.", city)
+        return []
+    city_lat, city_lon = city_coords
+    radius_km = CITY_RADIUS_M / 1000.0
+    nearby = [
+        loc for loc in all_fr_locs
+        if loc["lat"] is not None and loc["lon"] is not None
+        and _haversine_km(city_lat, city_lon, loc["lat"], loc["lon"]) <= radius_km
+    ]
+    LOGGER.info("%s : %d stations dans rayon %d km.", city, len(nearby), int(radius_km))
+    return nearby[:MAX_LOCATIONS_PER_CITY]
 
 
 def _fetch_measurements(sensor_id: int, date_from: datetime, date_to: datetime) -> List[Dict]:
@@ -210,10 +266,21 @@ def _clean_df(df: pd.DataFrame) -> pd.DataFrame:
     df["longitude"] = pd.to_numeric(df.get("longitude"), errors="coerce")
     df["latitude"] = pd.to_numeric(df.get("latitude"), errors="coerce")
 
-    # GPS valide ou NaN accepté
-    lat_ok = df["latitude"].isna() | df["latitude"].between(-90, 90)
-    lon_ok = df["longitude"].isna() | df["longitude"].between(-180, 180)
-    df = df[lat_ok & lon_ok]
+    # Filtre géographique : France Métropolitaine uniquement
+    # Rejette les stations hors bounding-box (Delhi, Santiago, Pays-Bas, etc.)
+    # On accepte aussi les entrées sans coordonnées (NaN) pour ne pas perdre de données valides
+    FRANCE_LAT = (41.0, 51.5)
+    FRANCE_LON = (-5.5, 10.0)
+    has_coords = df["latitude"].notna() & df["longitude"].notna()
+    in_france = (
+        df["latitude"].between(*FRANCE_LAT)
+        & df["longitude"].between(*FRANCE_LON)
+    )
+    before = len(df)
+    df = df[~has_coords | in_france]
+    dropped = before - len(df)
+    if dropped:
+        LOGGER.warning("Filtre France : %d mesures hors Métropole supprimées.", dropped)
 
     # Outliers
     for pol, max_val in OUTLIER_THRESHOLDS.items():
@@ -269,27 +336,36 @@ def iot_pollution_pipeline() -> None:
     start = EmptyOperator(task_id="start_pipeline")
 
     # ------------------------------------------------------------------
+    # ÉTAPE 0 : Charger toutes les stations françaises UNE SEULE FOIS
+    # (évite 8 × 10 pages d'appels API en parallèle → rate limit)
+    # ------------------------------------------------------------------
+
+    @task
+    def load_fr_stations() -> List[Dict]:
+        """Récupère les ~1000 stations françaises OpenAQ une seule fois."""
+        return _fetch_all_fr_stations()
+
+    # ------------------------------------------------------------------
     # ÉTAPE 1 : OpenAQ → bronze  (une instance par ville, en parallèle)
     # ------------------------------------------------------------------
 
     @task
-    def fetch_city_bronze(city_config: Dict[str, str], **context: Any) -> str:
+    def fetch_city_bronze(city_config: Dict[str, str], fr_stations: List[Dict], **context: Any) -> str:
         """
-        Appelle l'API OpenAQ pour une ville, fenêtre = dernières FETCH_WINDOW_HOURS heures.
-        Stocke le JSON brut en bronze S3. Retourne la clé bronze.
+        Filtre les stations françaises pour la ville, fetch les mesures
+        des dernières FETCH_WINDOW_HOURS heures. Stocke en bronze S3.
         """
         city: str = city_config["city"]
-        execution_ts: datetime = context["logical_date"]
         city_slug = city.lower().replace(" ", "_")
 
-        date_to   = execution_ts
-        date_from = execution_ts - timedelta(hours=FETCH_WINDOW_HOURS)
+        date_to   = datetime.now(timezone.utc)
+        date_from = date_to - timedelta(hours=FETCH_WINDOW_HOURS)
 
         LOGGER.info("%s : fetch OpenAQ %s → %s", city, date_from.isoformat(), date_to.isoformat())
 
-        locations = _fetch_locations(city)
+        locations = _filter_locations_for_city(city, fr_stations)
         if not locations:
-            LOGGER.warning("%s : aucune station OpenAQ trouvée.", city)
+            LOGGER.warning("%s : aucune station dans rayon %d km.", city, CITY_RADIUS_M // 1000)
             return ""
 
         LOGGER.info("%s : %d stations", city, len(locations))
@@ -298,21 +374,19 @@ def iot_pollution_pipeline() -> None:
 
         for loc in locations:
             loc_name = loc.get("name", "unknown")
-            coords   = loc.get("coordinates") or {}
-            lon      = coords.get("longitude")
-            lat      = coords.get("latitude")
+            lon      = loc.get("lon")
+            lat      = loc.get("lat")
 
             for sensor in loc.get("sensors", []):
                 sensor_id  = sensor.get("id")
-                param_name = (sensor.get("parameter") or {}).get("name", "").lower()
+                param_name = sensor.get("param", "").lower()
 
-                # Mapper vers nom interne
                 if param_name not in target_api_names:
                     continue
                 internal = next(k for k, v in POLLUTANTS_MAP.items() if v == param_name)
 
                 measurements = _fetch_measurements(sensor_id, date_from, date_to)
-                time.sleep(1.0)
+                time.sleep(0.5)
 
                 for m in measurements:
                     m_param = (m.get("parameter") or {}).get("name", "").lower()
@@ -334,7 +408,7 @@ def iot_pollution_pipeline() -> None:
 
         LOGGER.info("%s : %d mesures collectées.", city, len(rows))
 
-        bronze_key = _bronze_key(city_slug, execution_ts)
+        bronze_key = _bronze_key(city_slug, date_to)
         _upload_json(rows, bronze_key)
         return bronze_key
 
@@ -530,12 +604,13 @@ def iot_pollution_pipeline() -> None:
 
     city_configs = [{"city": c} for c in TARGET_CITIES]
 
-    bronze_keys  = fetch_city_bronze.expand(city_config=city_configs)
+    fr_stations  = load_fr_stations()
+    bronze_keys  = fetch_city_bronze.partial(fr_stations=fr_stations).expand(city_config=city_configs)
     silver_keys  = clean_to_silver.expand(bronze_key=bronze_keys)
     gold         = compute_pollution_gold(silver_keys)
     fin          = finalize_run()
 
-    start >> bronze_keys
+    start >> fr_stations >> bronze_keys
     gold  >> fin
 
 
