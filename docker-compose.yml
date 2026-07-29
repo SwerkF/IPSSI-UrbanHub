@@ -270,6 +270,39 @@ services:
       CITYBIKES_POLL_INTERVAL_SECONDS: "30"
     restart: unless-stopped
 
+  # Agent Faust — couche speed CityBikes (T2.1/T2.2/T2.3, Dev B). Consomme
+  # citybikes.raw, upsert serving_station_metrics, publie citybikes.critical.
+  speed-citybikes:
+    build:
+      context: .
+      dockerfile: speed_citybikes/Dockerfile
+    container_name: speed-citybikes
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+      postgres-serving-migrate:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_TOPIC_CITYBIKES_RAW: citybikes.raw
+      KAFKA_TOPIC_CITYBIKES_CRITICAL: citybikes.critical
+      SPEED_WINDOW_SECONDS: "300"
+      SPEED_WINDOW_EXPIRES_SECONDS: "900"
+      SPEED_CRITICAL_LOAD_FACTOR: "0.9"
+      SPEED_CRITICAL_MIN_BIKES: "2"
+      SERVING_PG_HOST: postgres-serving
+      SERVING_PG_PORT: "5432"
+      SERVING_PG_DB: ${SERVING_PG_DB}
+      SERVING_PG_USER: ${SERVING_PG_USER}
+      SERVING_PG_PASSWORD: ${SERVING_PG_PASSWORD}
+    networks:
+      - default
+      - serving-net
+    restart: unless-stopped
+
 networks:
   default:
   serving-net:
