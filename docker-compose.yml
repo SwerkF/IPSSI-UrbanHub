@@ -23,6 +23,11 @@ x-airflow-common: &airflow-common
     GOLD_PREFIX: ${GOLD_PREFIX}
     OPENAQ_API_URL: ${OPENAQ_API_URL}
     OPENAQ_API_KEY: ${OPENAQ_API_KEY}
+    SERVING_PG_HOST: ${SERVING_PG_HOST}
+    SERVING_PG_PORT: ${SERVING_PG_PORT}
+    SERVING_PG_DB: ${SERVING_PG_DB}
+    SERVING_PG_USER: ${SERVING_PG_USER}
+    SERVING_PG_PASSWORD: ${SERVING_PG_PASSWORD}
   volumes:
     - ./dags:/opt/airflow/dags
     - ./common:/opt/airflow/common
@@ -31,6 +36,9 @@ x-airflow-common: &airflow-common
   depends_on:
     postgres:
       condition: service_healthy
+  networks:
+    - default
+    - serving-net
 
 services:
   postgres:
@@ -92,6 +100,55 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    networks:
+      - default
+      - serving-net
+
+  # ---------------------------------------------------------------------
+  # Couche serving — Postgres/TimescaleDB (cf. architecture-big-data.md, T0.2)
+  # Réseau dédié "serving-net", séparé du réseau de la DB Airflow (service
+  # `postgres` ci-dessus, réseau "default" uniquement) : les deux bases ne
+  # se voient pas entre elles, seuls dashboard et les conteneurs airflow-*
+  # sont pontés sur les deux réseaux pour pouvoir s'y connecter.
+  # ---------------------------------------------------------------------
+
+  postgres-serving:
+    image: timescale/timescaledb:2.17.2-pg16
+    container_name: postgres-serving
+    environment:
+      POSTGRES_USER: ${SERVING_PG_USER}
+      POSTGRES_PASSWORD: ${SERVING_PG_PASSWORD}
+      POSTGRES_DB: ${SERVING_PG_DB}
+    volumes:
+      - postgres-serving-data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${SERVING_PG_USER}", "-d", "${SERVING_PG_DB}"]
+      interval: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - serving-net
+    restart: unless-stopped
+
+  # Applique serving/migrations/*.sql (idempotent, table de suivi schema_migrations).
+  postgres-serving-migrate:
+    build:
+      context: ./serving/migrations
+    container_name: postgres-serving-migrate
+    depends_on:
+      postgres-serving:
+        condition: service_healthy
+    environment:
+      SERVING_PG_HOST: postgres-serving
+      SERVING_PG_PORT: "5432"
+      SERVING_PG_DB: ${SERVING_PG_DB}
+      SERVING_PG_USER: ${SERVING_PG_USER}
+      SERVING_PG_PASSWORD: ${SERVING_PG_PASSWORD}
+    networks:
+      - serving-net
+    restart: "no"
 
   # ---------------------------------------------------------------------
   # Couche speed/serving — CityBikes uniquement (cf. architecture-big-data.md)
@@ -212,3 +269,10 @@ services:
       KAFKA_TOPIC_CITYBIKES_RAW: citybikes.raw
       CITYBIKES_POLL_INTERVAL_SECONDS: "30"
     restart: unless-stopped
+
+networks:
+  default:
+  serving-net:
+
+volumes:
+  postgres-serving-data:
