@@ -1,0 +1,19 @@
+{
+  "type": "record",
+  "name": "CityBikeStation",
+  "namespace": "com.urbanhub.citybikes",
+  "doc": "Etat d'une station de velos en libre-service, tel que publie sur le topic Kafka citybikes.raw",
+  "fields": [
+    {"name": "city", "type": "string"},
+    {"name": "network_id", "type": "string"},
+    {"name": "station_id", "type": ["null", "string"], "default": null},
+    {"name": "station_name", "type": ["null", "string"], "default": null},
+    {"name": "latitude", "type": ["null", "double"], "default": null},
+    {"name": "longitude", "type": ["null", "double"], "default": null},
+    {"name": "free_bikes", "type": ["null", "int"], "default": null},
+    {"name": "empty_slots", "type": ["null", "int"], "default": null},
+    {"name": "timestamp", "type": ["null", "string"], "default": null},
+    {"name": "collection_timestamp", "type": "string"},
+    {"name": "extra_info_json", "type": ["null", "string"], "default": null}
+  ]
+}
