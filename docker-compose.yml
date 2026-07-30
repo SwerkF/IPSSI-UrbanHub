@@ -105,11 +105,7 @@ services:
       - serving-net
 
   # ---------------------------------------------------------------------
-  # Couche serving — Postgres/TimescaleDB (cf. architecture-big-data.md, T0.2)
-  # Réseau dédié "serving-net", séparé du réseau de la DB Airflow (service
-  # `postgres` ci-dessus, réseau "default" uniquement) : les deux bases ne
-  # se voient pas entre elles, seuls dashboard et les conteneurs airflow-*
-  # sont pontés sur les deux réseaux pour pouvoir s'y connecter.
+  # Serving — Postgres/TimescaleDB
   # ---------------------------------------------------------------------
 
   postgres-serving:
@@ -132,7 +128,6 @@ services:
       - serving-net
     restart: unless-stopped
 
-  # Applique serving/migrations/*.sql (idempotent, table de suivi schema_migrations).
   postgres-serving-migrate:
     build:
       context: ./serving/migrations
@@ -151,8 +146,7 @@ services:
     restart: "no"
 
   # ---------------------------------------------------------------------
-  # Couche speed/serving — CityBikes uniquement (cf. architecture-big-data.md)
-  # Kafka en mode KRaft (pas de ZooKeeper) : broker + controller combinés.
+  # Kafka / Schema Registry / Connect / CityBikes
   # ---------------------------------------------------------------------
 
   kafka:
@@ -238,7 +232,6 @@ services:
       start_period: 30s
     restart: unless-stopped
 
-  # Enregistre le connector S3 Sink via l'API REST de Connect au démarrage (idempotent : PUT sur /config).
   kafka-connect-init:
     image: alpine:3.20
     container_name: kafka-connect-init
@@ -248,6 +241,7 @@ services:
     environment:
       IPSSI_S3_BUCKET: ${IPSSI_S3_BUCKET}
       IPSSI_S3_ENDPOINT: ${IPSSI_S3_ENDPOINT}
+      IPSSI_S3_REGION: ${IPSSI_S3_REGION}
     volumes:
       - ./kafka/connect:/connect-config:ro
     entrypoint: ["/bin/sh", "/connect-config/register-connectors.sh"]
@@ -270,8 +264,6 @@ services:
       CITYBIKES_POLL_INTERVAL_SECONDS: "30"
     restart: unless-stopped
 
-  # Agent Faust — couche speed CityBikes (T2.1/T2.2/T2.3, Dev B). Consomme
-  # citybikes.raw, upsert serving_station_metrics, publie citybikes.critical.
   speed-citybikes:
     build:
       context: .

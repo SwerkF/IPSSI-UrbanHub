@@ -1,0 +1,7 @@
+# Scripts exécutés dans des conteneurs Linux : toujours LF, quel que soit
+# core.autocrlf côté client Windows. Un CRLF ici casse le shebang/`set -eu`
+# (le \r est lu comme un caractère d'option en plus par sh/bash).
+*.sh text eol=lf
+*.py text eol=lf
+Dockerfile text eol=lf
+*.sql text eol=lf

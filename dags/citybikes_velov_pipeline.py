@@ -3,8 +3,9 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 from datetime import datetime, timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import pyarrow as pa
@@ -21,6 +22,7 @@ from common.garage_storage import (
     list_common_prefixes,
     upload_fileobj,
 )
+from common.serving_postgres import upsert_gold_metrics
 
 LOGGER = logging.getLogger("citybikes_bronze_silver_gold")
 
@@ -141,6 +143,91 @@ def _upload_df_as_parquet(df: pd.DataFrame, s3_key: str) -> None:
     buffer.seek(0)
     upload_fileobj(buffer, s3_key)
     LOGGER.info("Parquet écrit : %s (%d lignes)", s3_key, len(df))
+
+
+# ---------------------------------------------------------------------------
+# Helpers — gold Parquet -> Postgres
+# ---------------------------------------------------------------------------
+
+_GOLD_METRIC_DIMENSIONS = {
+    "usage_by_station": "station",
+    "city_supply": "city",
+    "hourly_usage": "hour",
+    "geo_balance": "city",
+    "critical_stations": "station",
+}
+
+
+def _safe_float(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) else f
+
+
+def _clean(value: Any) -> Any:
+    return None if value is None or (isinstance(value, float) and math.isnan(value)) else value
+
+
+def _gold_df_to_rows(
+    metric_name: str, df: pd.DataFrame, execution_ts: datetime
+) -> List[Dict[str, Any]]:
+    dimension = _GOLD_METRIC_DIMENSIONS[metric_name]
+    payload_cols = [c for c in df.columns if c not in ("city", "station_id", "station_name", "hour")]
+
+    rows: List[Dict[str, Any]] = []
+    for _, r in df.iterrows():
+        payload = {col: _safe_float(r[col]) for col in payload_cols}
+
+        if dimension == "station":
+            city = _clean(r.get("city"))
+            station_id = _clean(r.get("station_id"))
+            rows.append(
+                {
+                    "metric_name": metric_name,
+                    "dimension_key": f"{city}:{station_id}",
+                    "city": city,
+                    "station_id": str(station_id) if station_id is not None else None,
+                    "station_name": _clean(r.get("station_name")),
+                    "metric_hour": None,
+                    "payload": payload,
+                    "execution_ts": execution_ts,
+                }
+            )
+        elif dimension == "city":
+            city = _clean(r.get("city"))
+            rows.append(
+                {
+                    "metric_name": metric_name,
+                    "dimension_key": str(city),
+                    "city": city,
+                    "station_id": None,
+                    "station_name": None,
+                    "metric_hour": None,
+                    "payload": payload,
+                    "execution_ts": execution_ts,
+                }
+            )
+        elif dimension == "hour":
+            hour = r["hour"]
+            hour_dt = hour.to_pydatetime() if hasattr(hour, "to_pydatetime") else hour
+            rows.append(
+                {
+                    "metric_name": metric_name,
+                    "dimension_key": hour_dt.isoformat(),
+                    "city": None,
+                    "station_id": None,
+                    "station_name": None,
+                    "metric_hour": hour_dt,
+                    "payload": payload,
+                    "execution_ts": execution_ts,
+                }
+            )
+
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +445,34 @@ def citybikes_pipeline() -> None:
             raise
 
     # ------------------------------------------------------------------
-    # ÉTAPE 4 : finalisation (s'exécute même si des villes ont échoué)
+    # ÉTAPE 4 : gold -> Postgres serving
+    # ------------------------------------------------------------------
+
+    @task
+    def gold_to_postgres(**context: Any) -> None:
+        execution_ts: datetime = context["logical_date"]
+        LOGGER.info("Début gold_to_postgres pour %s", execution_ts.isoformat())
+
+        rows: List[Dict[str, Any]] = []
+        for metric_name in _GOLD_METRIC_DIMENSIONS:
+            gold_key = _build_gold_key(metric_name, execution_ts)
+            tmp = f"/tmp/gold_{metric_name}.parquet"
+            try:
+                download_object_to_file(gold_key, tmp)
+            except Exception as exc:
+                LOGGER.warning(
+                    "Gold introuvable pour %s (%s) : %s — ignoré", metric_name, gold_key, exc
+                )
+                continue
+
+            df = pd.read_parquet(tmp)
+            rows.extend(_gold_df_to_rows(metric_name, df, execution_ts))
+
+        upsert_gold_metrics(rows)
+        LOGGER.info("gold_to_postgres terminé : %d ligne(s) upsertées", len(rows))
+
+    # ------------------------------------------------------------------
+    # ÉTAPE 5 : finalisation (s'exécute même si des villes ont échoué)
     # ------------------------------------------------------------------
 
     @task(trigger_rule=TriggerRule.ALL_DONE)
@@ -387,10 +501,11 @@ def citybikes_pipeline() -> None:
     bronze_keys = fetch_city_to_bronze.expand(city_config=city_configs)
     silver_keys = bronze_to_silver.expand(bronze_key=bronze_keys)
     gold = compute_gold_metrics(silver_keys)
+    pg = gold_to_postgres()
     fin = finalize_run()
 
     start >> bronze_keys
-    gold >> fin
+    gold >> pg >> fin
 
 
 citybikes_dag = citybikes_pipeline()

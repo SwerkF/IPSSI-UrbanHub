@@ -1,8 +1,4 @@
-"""Upsert des métriques speed layer (fenêtre 5 min) dans serving_station_metrics.
-
-Cf. serving/migrations/0002_create_serving_station_metrics.sql pour le schéma et
-la requête d'upsert de référence (T2.3).
-"""
+"""Upsert des métriques speed layer dans serving_station_metrics."""
 from __future__ import annotations
 
 import logging
@@ -60,7 +56,6 @@ def _get_connection():
 
 
 def upsert_station_metrics(rows: List[Dict[str, Any]]) -> None:
-    """Appelé depuis un executor (bloquant) — voir app.py::flush_window."""
     if not rows:
         return
 

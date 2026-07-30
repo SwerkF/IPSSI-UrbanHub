@@ -1,10 +1,4 @@
-"""Décodage Avro (wire format Confluent) des messages du topic citybikes.raw.
-
-Faust ne gère pas nativement le wire format Confluent (magic byte + schema id) ;
-le topic est donc consommé en `value_type=bytes` (voir app.py) et décodé ici via
-confluent-kafka, qui interroge le Schema Registry pour retrouver le schéma associé
-à chaque message (même client que streaming_bikes/collect_bikes_data.py, en lecture).
-"""
+"""Décodage Avro (wire format Confluent) des messages citybikes.raw."""
 from __future__ import annotations
 
 from typing import Any, Dict
