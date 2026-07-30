@@ -1,11 +1,4 @@
-"""Agent Faust — couche speed CityBikes (T2.1 / T2.2 / T2.3).
-
-Consomme `citybikes.raw` (Avro), agrège par station sur une fenêtre tumbling de
-`SPEED_WINDOW_SECONDS` (5 min par défaut) et calcule `load_factor` — même
-définition que `compute_gold_metrics` dans dags/citybikes_velov_pipeline.py.
-Toutes les `SPEED_WINDOW_SECONDS`, la fenêtre écoulée est flushée : upsert dans
-`serving_station_metrics` (Postgres) et publication des stations critiques
-(>90% chargé ou <2 vélos) sur le topic `citybikes.critical`.
+"""Agent Faust — couche speed CityBikes.
 
 Lancement : `faust -A speed_citybikes.app worker -l info`.
 """
@@ -57,27 +50,31 @@ class CriticalAlert(faust.Record, serializer="json"):
     window_end: str
 
 
+class StationAgg(faust.Record, serializer="json"):
+    """Cumul par station sur la fenêtre courante.
+
+    Un seul champ Table (au lieu de trois : bikes_sum/slots_sum/count) pour
+    n'écrire qu'une fois par message reçu sur le changelog Kafka interne.
+    3 Tables séparées = 3 écritures Kafka par message ; à ~94 msg/s en entrée
+    ça sature le buffer producer interne de Faust ("producer buffer full" en
+    boucle, plus aucune fenêtre ne se ferme). Ici : 1 écriture par message.
+    """
+
+    bikes_sum: int = 0
+    slots_sum: int = 0
+    count: int = 0
+
+
 critical_topic = app.topic(KAFKA_TOPIC_CRITICAL, key_type=str, value_type=CriticalAlert)
 
 _window_expires = timedelta(seconds=SPEED_WINDOW_EXPIRES_SECONDS)
 
-bikes_sum_table = app.Table("speed-citybikes-bikes-sum", default=int).tumbling(
-    SPEED_WINDOW_SECONDS, expires=_window_expires
-)
-slots_sum_table = app.Table("speed-citybikes-slots-sum", default=int).tumbling(
-    SPEED_WINDOW_SECONDS, expires=_window_expires
-)
-count_table = app.Table("speed-citybikes-obs-count", default=int).tumbling(
+agg_table = app.Table("speed-citybikes-agg", default=StationAgg).tumbling(
     SPEED_WINDOW_SECONDS, expires=_window_expires
 )
 
-# Dernières métadonnées connues par station (pas de fenêtrage : juste "la dernière
-# valeur vue"), utilisées pour enrichir la ligne upsertée / l'alerte critique.
 station_info_table = app.Table("speed-citybikes-station-info", default=dict)
 
-# Clés de station observées depuis le démarrage du process — indique à flush_window()
-# quelles stations parcourir. État local au worker (pas de Table Faust) : pas besoin de
-# durabilité entre redémarrages, la couche batch reste la source de vérité (Lambda).
 _known_station_keys: set[str] = set()
 
 
@@ -103,17 +100,24 @@ async def consume_raw(stream: faust.StreamT) -> None:
         bikes = record.get("free_bikes") or 0
         slots = record.get("empty_slots") or 0
 
-        bikes_sum_table[station_key] += bikes
-        slots_sum_table[station_key] += slots
-        count_table[station_key] += 1
-        station_info_table[station_key] = {
-            "city": city,
-            "station_id": station_id,
-            "station_name": record.get("station_name"),
-            "latitude": record.get("latitude"),
-            "longitude": record.get("longitude"),
-        }
-        _known_station_keys.add(station_key)
+        current = agg_table[station_key].now()
+        agg_table[station_key] = StationAgg(
+            bikes_sum=current.bikes_sum + bikes,
+            slots_sum=current.slots_sum + slots,
+            count=current.count + 1,
+        )
+
+        # station_name/latitude/longitude sont statiques : ne les réécrire
+        # qu'à la première observation, pas à chaque message (cf. StationAgg).
+        if station_key not in _known_station_keys:
+            station_info_table[station_key] = {
+                "city": city,
+                "station_id": station_id,
+                "station_name": record.get("station_name"),
+                "latitude": record.get("latitude"),
+                "longitude": record.get("longitude"),
+            }
+            _known_station_keys.add(station_key)
 
 
 @app.timer(interval=SPEED_WINDOW_SECONDS)
@@ -127,15 +131,14 @@ async def flush_window() -> None:
     critical_alerts = []
 
     for station_key in list(_known_station_keys):
-        # .now() : lecture hors contexte de stream (le timer n'a pas d'event courant),
-        # donc fenêtre déterminée par horloge murale plutôt que par timestamp du message.
-        count = count_table[station_key].now()
+        agg = agg_table[station_key].now()
+        count = agg.count
         if not count:
             continue
 
         info = station_info_table[station_key]
-        bikes_available = round(bikes_sum_table[station_key].now() / count)
-        free_slots = round(slots_sum_table[station_key].now() / count)
+        bikes_available = round(agg.bikes_sum / count)
+        free_slots = round(agg.slots_sum / count)
         capacity = bikes_available + free_slots
         load_factor = (bikes_available / capacity) if capacity else 0.0
         is_critical = (

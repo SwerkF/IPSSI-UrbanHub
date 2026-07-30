@@ -57,6 +57,13 @@ Ces deux tâches sont indépendantes entre elles → démarrage en parallèle d�
 | T3.2 | Nouvelle tâche Airflow `gold_to_postgres` en fin de DAG `citybikes_bronze_silver_gold` : écrit les Parquet gold dans `serving_gold_metrics` | T3.1 | Tâche visible dans le DAG existant, n'affecte pas les tâches bronze/silver/gold actuelles |
 | T3.3 | Vérification non-régression : DAGs `weather_batch_pipeline` et `iot_pollution_pipeline` restent strictement inchangés (pas de couche speed pour ces flux) | T1.2 | Les deux DAGs tournent sans modification, documenté dans le doc archi pourquoi ils restent hors périmètre |
 
+**T3.2 — implémentation :**
+- Nouvelle tâche `gold_to_postgres` dans `dags/citybikes_velov_pipeline.py`, câblée `gold >> pg >> fin` (avant `finalize_run`, `trigger_rule=ALL_DONE` inchangé).
+- Reconstruit les 5 clés S3 gold via `_build_gold_key` (déterministe sur `execution_ts`, même fonction que `compute_gold_metrics`) plutôt que de dépendre d'un XCom — zéro modification des tâches bronze/silver/gold existantes.
+- Upsert générique via `common/serving_postgres.py` (même pattern connexion/`executemany`/`ON CONFLICT` que `speed_citybikes/postgres_sink.py`), clé `(metric_name, dimension_key)` — `dimension_key` = `city:station_id` pour `usage_by_station`/`critical_stations`, `city` pour `city_supply`/`geo_balance`, heure ISO pour `hourly_usage`.
+- `psycopg2-binary` ajouté à `requirements.txt` (image Airflow).
+- Gold manquant (clé introuvable) : logué en warning, ignoré, ne fait pas échouer la tâche — cohérent avec la tolérance déjà présente dans `finalize_run`.
+
 **T3.3 — preuve de vérification :**
 1. `git diff --stat dags/weather_batch_pipeline.py dags/iot_pollution_pipeline.py` → vide, aucune ligne modifiée.
 2. `kafka/connect/citybikes-s3-sink.json` : `topics: citybikes.raw` → `topics.dir: bronze/city-bike` uniquement ; aucun recouvrement avec `bronze/batch_weather` (weather) ni `bronze/iot_pollution` (IOT), confirmé par grep des `BRONZE_PREFIX` de chaque DAG.

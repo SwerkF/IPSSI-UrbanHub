@@ -1,9 +1,4 @@
-"""Applique les fichiers *.sql de ce dossier, dans l'ordre, une seule fois chacun.
-
-Suit les migrations déjà appliquées dans une table `schema_migrations` (bookkeeping
-minimal, pas de framework externe) pour rester idempotent : relancer ce script
-après ajout d'un nouveau fichier ne réexécute pas les précédents.
-"""
+"""Applique les fichiers *.sql de ce dossier, dans l'ordre, une seule fois chacun."""
 from __future__ import annotations
 
 import os

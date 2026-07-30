@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -9,6 +10,7 @@ import boto3
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import psycopg2
 import streamlit as st
 from botocore.config import Config
 from dotenv import load_dotenv
@@ -21,7 +23,6 @@ load_dotenv()
 
 BUCKET = os.environ.get("IPSSI_S3_BUCKET", "ipssi-datalake")
 GOLD_PREFIX = "gold/city-bike"
-SILVER_PREFIX = "silver/city-bike"
 WEATHER_GOLD_PREFIX = "gold/batch_weather"
 IOT_GOLD_PREFIX = "gold/iot_pollution"
 
@@ -77,15 +78,6 @@ def list_snapshots(metric: str) -> List[str]:
     return sorted(keys, reverse=True)
 
 
-@st.cache_data(ttl=60)
-def load_latest_gold(metric: str, key: Optional[str] = None) -> pd.DataFrame:
-    snapshots = list_snapshots(metric)
-    if not snapshots:
-        return pd.DataFrame()
-    target = key or snapshots[0]
-    return read_parquet(target)
-
-
 @st.cache_data(ttl=300)
 def load_iot_gold(metric: str) -> pd.DataFrame:
     key = f"{IOT_GOLD_PREFIX}/{metric}.parquet"
@@ -104,23 +96,54 @@ def load_weather_gold(metric: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+# ---------------------------------------------------------------------------
+# Postgres helpers
+# ---------------------------------------------------------------------------
+
+
+@st.cache_resource
+def get_pg_connection():
+    return psycopg2.connect(
+        host=os.environ.get("SERVING_PG_HOST", "postgres-serving"),
+        port=os.environ.get("SERVING_PG_PORT", "5432"),
+        dbname=os.environ.get("SERVING_PG_DB", "urbanhub_serving"),
+        user=os.environ.get("SERVING_PG_USER", "urbanhub"),
+        password=os.environ["SERVING_PG_PASSWORD"],
+    )
+
+
+@st.cache_data(ttl=15)
+def load_live_stations() -> pd.DataFrame:
+    conn = get_pg_connection()
+    return pd.read_sql_query(
+        """
+        SELECT city, station_id, station_name, latitude, longitude,
+               bikes_available, free_slots, capacity, load_factor,
+               is_critical, window_start, window_end, updated_at
+        FROM serving_station_metrics
+        ORDER BY city, station_name
+        """,
+        conn,
+    )
+
+
 @st.cache_data(ttl=60)
-def load_silver_all_cities(snapshot_key_prefix: str) -> pd.DataFrame:
-    """Charge et concatène tous les silver de la tranche horaire sélectionnée."""
-    keys = [k for k in _list_keys(snapshot_key_prefix) if k.endswith(".parquet")]
-    if not keys:
-        return pd.DataFrame()
-    frames = [read_parquet(k) for k in keys]
-    return pd.concat(frames, ignore_index=True)
-
-
-def _snapshot_label(key: str) -> str:
-    parts = key.replace(".parquet", "").split("/")
-    try:
-        year, month, day, hour, minute = parts[-5], parts[-4], parts[-3], parts[-2], parts[-1]
-        return f"{day}/{month}/{year} {hour}:{minute}"
-    except Exception:
-        return key
+def load_gold_metric(metric_name: str) -> pd.DataFrame:
+    conn = get_pg_connection()
+    df = pd.read_sql_query(
+        """
+        SELECT city, station_id, station_name, metric_hour, payload,
+               execution_ts, computed_at
+        FROM serving_gold_metrics
+        WHERE metric_name = %(metric_name)s
+        """,
+        conn,
+        params={"metric_name": metric_name},
+    )
+    if df.empty:
+        return df
+    payload_df = pd.json_normalize(df["payload"])
+    return pd.concat([df.drop(columns=["payload"]), payload_df], axis=1)
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +157,11 @@ def _kpi(col, label: str, value: str, delta: Optional[str] = None) -> None:
 
 
 def _no_data() -> None:
-    st.info("Aucune donnée disponible pour cette tranche. Lance le DAG Airflow d'abord.", icon="ℹ️")
+    st.info(
+        "Aucune donnée disponible. Vérifie que citybikes-producer + speed_citybikes (Faust) "
+        "tournent (vue live), et/ou que le DAG Airflow a tourné au moins une fois (historique).",
+        icon="ℹ️",
+    )
 
 
 def _no_weather_data() -> None:
@@ -703,16 +730,6 @@ st.sidebar.image(
 st.sidebar.title("🚲 CityBike")
 st.sidebar.markdown("---")
 
-snapshots_usage = list_snapshots("usage_by_station")
-snapshot_labels = [_snapshot_label(k) for k in snapshots_usage]
-
-selected_label = st.sidebar.selectbox(
-    "Tranche de données",
-    options=snapshot_labels if snapshot_labels else ["(aucune)"],
-    index=0,
-)
-selected_key = snapshots_usage[snapshot_labels.index(selected_label)] if snapshots_usage else None
-
 if st.sidebar.button("🔄 Rafraîchir", use_container_width=True):
     st.cache_data.clear()
     st.rerun()
@@ -720,7 +737,10 @@ if st.sidebar.button("🔄 Rafraîchir", use_container_width=True):
 auto_refresh = st.sidebar.toggle("Auto-refresh (30s)", value=True)
 
 st.sidebar.markdown("---")
-st.sidebar.caption("Les données sont mises à jour toutes les 5 min via Airflow.")
+st.sidebar.caption(
+    "CityBike : vue live (Postgres serving, cache 15s) · "
+    "Météo / Pollution IOT : batch Airflow."
+)
 
 if auto_refresh:
     from streamlit_autorefresh import st_autorefresh
@@ -730,46 +750,14 @@ if auto_refresh:
 # Charger les données
 # ---------------------------------------------------------------------------
 
-df_usage: pd.DataFrame = pd.DataFrame()
-df_supply: pd.DataFrame = pd.DataFrame()
-df_hourly: pd.DataFrame = pd.DataFrame()
-df_geo: pd.DataFrame = pd.DataFrame()
-df_critical: pd.DataFrame = pd.DataFrame()
-df_silver: pd.DataFrame = pd.DataFrame()
+_pg_load_start = time.perf_counter()
+df_live = load_live_stations()
+df_supply = load_gold_metric("city_supply")
+df_geo = load_gold_metric("geo_balance")
+pg_load_ms = (time.perf_counter() - _pg_load_start) * 1000
 
-if selected_key:
-    base_ts = selected_key.replace("usage_by_station/", "").replace(".parquet", "")
-    parts = base_ts.split("/")
-
-    df_usage = load_latest_gold("usage_by_station", selected_key)
-    df_supply = load_latest_gold(
-        "city_supply",
-        selected_key.replace("usage_by_station", "city_supply"),
-    )
-    df_hourly = load_latest_gold(
-        "hourly_usage",
-        selected_key.replace("usage_by_station", "hourly_usage"),
-    )
-    df_geo = load_latest_gold(
-        "geo_balance",
-        selected_key.replace("usage_by_station", "geo_balance"),
-    )
-    df_critical = load_latest_gold(
-        "critical_stations",
-        selected_key.replace("usage_by_station", "critical_stations"),
-    )
-
-    if len(parts) >= 5:
-        year, month, day, hour, minute = parts[-5], parts[-4], parts[-3], parts[-2], parts[-1]
-        silver_prefix = f"{SILVER_PREFIX}/"
-        silver_suffix = f"/{year}/{month}/{day}/{hour}/{minute}/stations.parquet"
-        silver_keys = [
-            k for k in _list_keys(silver_prefix)
-            if k.endswith(silver_suffix)
-        ]
-        if silver_keys:
-            frames = [read_parquet(k) for k in silver_keys]
-            df_silver = pd.concat(frames, ignore_index=True)
+df_critical = df_live[df_live["is_critical"]].copy() if not df_live.empty else pd.DataFrame()
+last_updated = df_live["updated_at"].max() if not df_live.empty else None
 
 # ---------------------------------------------------------------------------
 # Header
@@ -785,7 +773,11 @@ st.sidebar.markdown("---")
 
 if page == "🚲 CityBike":
     st.title("🚲 CityBike — Dashboard temps réel")
-    st.caption(f"Tranche sélectionnée : **{selected_label}**")
+    freshness = f"il y a {(datetime.now(timezone.utc) - last_updated).seconds}s" if last_updated is not None else "—"
+    st.caption(
+        f"Vue en direct (Postgres serving) · dernière mise à jour station : **{freshness}** "
+        f"· chargé en **{pg_load_ms:.0f} ms**"
+    )
 else:
     st.title("🌦️ Météo — Analyse historique NOAA")
     st.caption("Données NOAA ISD · 5 ans · 7 villes françaises")
@@ -795,12 +787,12 @@ st.divider()
 # KPIs globaux
 # ---------------------------------------------------------------------------
 
-if not df_usage.empty and not df_geo.empty:
-    total_stations = len(df_usage)
-    nb_villes = df_usage["city"].nunique() if "city" in df_usage.columns else 0
-    total_bikes = int(df_geo["bikes_available"].sum()) if "bikes_available" in df_geo.columns else 0
-    total_slots = int(df_geo["free_slots"].sum()) if "free_slots" in df_geo.columns else 0
-    avg_load = df_usage["load_factor"].mean() * 100 if "load_factor" in df_usage.columns else 0
+if not df_live.empty:
+    total_stations = len(df_live)
+    nb_villes = df_live["city"].nunique()
+    total_bikes = int(df_live["bikes_available"].sum())
+    total_slots = int(df_live["free_slots"].sum())
+    avg_load = df_live["load_factor"].mean() * 100
     nb_critical = len(df_critical) if not df_critical.empty else 0
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -830,17 +822,13 @@ tab_map, tab_usage, tab_supply, tab_critical, tab_temporal = st.tabs(
 
 # ---- CARTE ----------------------------------------------------------------
 with tab_map:
-    if df_silver.empty:
+    if df_live.empty:
         _no_data()
     else:
-        df_map = df_silver.dropna(subset=["latitude", "longitude"])
-        df_map = df_map.copy()
+        df_map = df_live.dropna(subset=["latitude", "longitude"]).copy()
         df_map["bikes_available"] = pd.to_numeric(df_map["bikes_available"], errors="coerce").fillna(0)
         df_map["free_slots"] = pd.to_numeric(df_map["free_slots"], errors="coerce").fillna(0)
-        df_map["capacity"] = df_map["bikes_available"] + df_map["free_slots"]
-        df_map["load_pct"] = (
-            (df_map["bikes_available"] / df_map["capacity"].replace(0, pd.NA)) * 100
-        ).fillna(0).round(1)
+        df_map["load_pct"] = (df_map["load_factor"].fillna(0) * 100).round(1)
         df_map["hover"] = (
             "<b>" + df_map["station_name"].fillna("?") + "</b><br>"
             + "🚲 " + df_map["bikes_available"].astype(int).astype(str) + " vélos<br>"
@@ -877,14 +865,14 @@ with tab_map:
 
 # ---- UTILISATION ----------------------------------------------------------
 with tab_usage:
-    if df_usage.empty:
+    if df_live.empty:
         _no_data()
     else:
         col_left, col_right = st.columns([2, 1])
 
         with col_left:
             top_n = st.slider("Top N stations", min_value=5, max_value=50, value=20, key="top_n")
-            df_top = df_usage.nlargest(top_n, "load_factor").copy()
+            df_top = df_live.nlargest(top_n, "load_factor").copy()
             df_top["load_pct"] = (df_top["load_factor"] * 100).round(1)
             df_top["label"] = df_top["station_name"].fillna(df_top["station_id"])
 
@@ -906,7 +894,7 @@ with tab_usage:
 
         with col_right:
             st.markdown("### Distribution par ville")
-            df_box = df_usage.copy()
+            df_box = df_live.copy()
             df_box["load_pct"] = (df_box["load_factor"] * 100).round(1)
             fig2 = px.box(
                 df_box,
